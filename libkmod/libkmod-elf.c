@@ -947,7 +947,8 @@ static int kmod_elf_versions_hash(const struct kmod_elf *elf, uint64_t off,
 
 	elf_get_modversion_lengths(elf, &verlen, &crclen, &namlen);
 
-	h = hash_new(vercount, NULL);
+	/* a few names per bucket, at least 2 buckets for align_power2() */
+	h = hash_new(vercount / 4 + 2, NULL);
 	if (h == NULL)
 		return -ENOMEM;
 
@@ -1162,23 +1163,8 @@ int kmod_elf_get_dependency_symbols(const struct kmod_elf *elf,
 	if (visited_versions != NULL) {
 		/* module_layout/struct_module are not visited, but needed */
 		for (i = 0; i < vercount; i++) {
-			if (visited_versions[i] == 0) {
-				const char *name;
-				size_t nlen;
-
-				name = elf_get_mem(elf, ver_off + i * verlen + crclen);
-				nlen = strnlen(name, namlen);
-
-				if (nlen == namlen) {
-					ELFDBG(elf, "symbol name at index %zu too long\n",
-					       i);
-					free(visited_versions);
-					free(symcrcs);
-					return -EINVAL;
-				}
-
+			if (visited_versions[i] == 0)
 				count++;
-			}
 		}
 	}
 
