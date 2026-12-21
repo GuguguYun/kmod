@@ -965,7 +965,6 @@ struct mod {
 	int dep_sort_idx; /* topological sort index */
 	uint16_t idx; /* index in depmod->modules.array */
 	uint16_t users; /* how many modules depend on this one */
-	bool visited; /* helper field to report cycles */
 	struct vertex *vertex; /* helper field to report cycles */
 	char modname[];
 };
@@ -1758,6 +1757,16 @@ static struct vertex *vertex_new(struct mod *mod, struct vertex *parent)
 	return v;
 }
 
+/* Whether @mod is on the path from the root to @vertex */
+static bool vertex_in_path(const struct vertex *vertex, const struct mod *mod)
+{
+	for (; vertex != NULL; vertex = vertex->parent) {
+		if (vertex->mod == mod)
+			return true;
+	}
+	return false;
+}
+
 static void depmod_list_remove_data(struct kmod_list **list, void *data)
 {
 	struct kmod_list *l;
@@ -1824,8 +1833,7 @@ out:
 }
 
 static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list **roots,
-					  void **stack, size_t stack_size,
-					  struct hash *loop_set)
+					  struct array *stack, struct hash *loop_set)
 {
 	struct kmod_list *free_list = NULL; /* struct vertex */
 	struct kmod_list *l;
@@ -1834,7 +1842,6 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 	struct vertex *v;
 	struct mod *m;
 	struct mod **itr, **itr_end;
-	size_t is;
 	int ret = -ENOMEM;
 
 	root = vertex_new(root_mod, NULL);
@@ -1851,17 +1858,20 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 	}
 	free_list = l;
 
-	is = 0;
-	stack[is++] = (void *)root;
+	stack->count = 0;
+	if (array_append(stack, root) < 0) {
+		ERR("No memory to report cycles\n");
+		goto out;
+	}
 
-	while (is > 0) {
-		vertex = stack[--is];
+	while (stack->count > 0) {
+		vertex = stack->array[--stack->count];
 		m = vertex->mod;
 		/*
 		 * because of the topological sort we can start only
 		 * from part of a loop or from a branch after a loop
 		 */
-		if (m->visited && m == root->mod) {
+		if (vertex != root && m == root->mod) {
 			int rc;
 			rc = depmod_report_one_cycle(vertex, roots, loop_set);
 			if (rc != 0) {
@@ -1871,17 +1881,8 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 			continue;
 		}
 
-		m->visited = true;
 		if (m->deps.count == 0) {
-			/*
-			 * boundary condition: if there is more than one
-			 * single node branch (not a loop), it is
-			 * recognized as a loop by the code above:
-			 * m->visited because more then one,
-			 * m == root->mod since it is a single node.
-			 * So, prevent deeping into the branch second
-			 * time.
-			 */
+			/* not part of a loop, no need to start from it later */
 			depmod_list_remove_data(roots, m);
 
 			continue;
@@ -1891,13 +1892,21 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 		itr_end = itr + m->deps.count;
 		for (; itr < itr_end; itr++) {
 			struct mod *dep = *itr;
+
+			/*
+			 * Only follow paths that do not cross themselves: a loop
+			 * that does not go through the root is reported when
+			 * starting from one of its own modules, and going around
+			 * it from here would never end.
+			 */
+			if (dep != root->mod && vertex_in_path(vertex, dep))
+				continue;
+
 			v = vertex_new(dep, vertex);
 			if (v == NULL) {
 				ERR("No memory to report cycles\n");
 				goto out;
 			}
-			assert(is < stack_size);
-			stack[is++] = v;
 
 			l = kmod_list_append(free_list, v);
 			if (l == NULL) {
@@ -1906,6 +1915,11 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 				goto out;
 			}
 			free_list = l;
+
+			if (array_append(stack, v) < 0) {
+				ERR("No memory to report cycles\n");
+				goto out;
+			}
 		}
 	}
 	ret = 0;
@@ -1921,15 +1935,17 @@ static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_
 	int num_cyclic = 0;
 	struct kmod_list *roots = NULL; /* struct mod */
 	struct kmod_list *l;
-	size_t n_r; /* local n_roots */
 	int i;
 	int err;
-	_cleanup_free_ void **stack = NULL;
+	struct array stack;
 	struct mod *m;
 	struct mod *root;
 	struct hash *loop_set;
 
-	for (i = 0, n_r = 0; i < n_mods; i++) {
+	/* paths to follow, only allocated on first use */
+	array_init(&stack, n_mods);
+
+	for (i = 0; i < n_mods; i++) {
 		if (users[i] <= 0)
 			continue;
 		m = depmod->modules.array[i];
@@ -1939,13 +1955,6 @@ static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_
 			goto out_list;
 		}
 		roots = l;
-		n_r++;
-	}
-
-	_clang_suppress_alloc_ stack = malloc(n_r * sizeof(void *));
-	if (stack == NULL) {
-		ERR("No memory to report cycles\n");
-		goto out_list;
 	}
 
 	loop_set = hash_new(16, NULL);
@@ -1958,7 +1967,7 @@ static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_
 		root = roots->data;
 		l = kmod_list_remove(roots);
 		roots = l;
-		err = depmod_report_cycles_from_root(root, &roots, stack, n_r, loop_set);
+		err = depmod_report_cycles_from_root(root, &roots, &stack, loop_set);
 		if (err < 0)
 			goto out_hash;
 	}
@@ -1969,6 +1978,7 @@ static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_
 out_hash:
 	hash_free(loop_set);
 out_list:
+	array_free_array(&stack);
 	while (roots != NULL) {
 		/* no need to free data, come from outside */
 		roots = kmod_list_remove(roots);
