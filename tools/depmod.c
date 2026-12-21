@@ -1833,7 +1833,8 @@ out:
 }
 
 static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list **roots,
-					  struct array *stack, struct hash *loop_set)
+					  struct array *stack, const uint16_t *scc,
+					  struct hash *loop_set)
 {
 	struct kmod_list *free_list = NULL; /* struct vertex */
 	struct kmod_list *l;
@@ -1867,10 +1868,7 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 	while (stack->count > 0) {
 		vertex = stack->array[--stack->count];
 		m = vertex->mod;
-		/*
-		 * because of the topological sort we can start only
-		 * from part of a loop or from a branch after a loop
-		 */
+		/* back at the root through a dependency: one more cycle */
 		if (vertex != root && m == root->mod) {
 			int rc;
 			rc = depmod_report_one_cycle(vertex, roots, loop_set);
@@ -1881,17 +1879,14 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 			continue;
 		}
 
-		if (m->deps.count == 0) {
-			/* not part of a loop, no need to start from it later */
-			depmod_list_remove_data(roots, m);
-
-			continue;
-		}
-
 		itr = (struct mod **)m->deps.array;
 		itr_end = itr + m->deps.count;
 		for (; itr < itr_end; itr++) {
 			struct mod *dep = *itr;
+
+			/* nothing outside of the loops of the root leads back to it */
+			if (scc[dep->idx] != scc[root->mod->idx])
+				continue;
 
 			/*
 			 * Only follow paths that do not cross themselves: going
@@ -1930,6 +1925,97 @@ out:
 	return ret;
 }
 
+static bool mod_depends_on_itself(const struct mod *mod)
+{
+	size_t i;
+
+	for (i = 0; i < mod->deps.count; i++) {
+		if (mod->deps.array[i] == mod)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Find the strongly connected components of the modules left over by the
+ * topological sort, with Tarjan's algorithm. On return scc[i] identifies the
+ * component of module i, and is 0 for the modules that are not in a loop:
+ * alone in their component and not depending on themselves. The dependencies
+ * of a module left over are left over too.
+ */
+static int depmod_find_loops(struct depmod *depmod, uint16_t n_mods,
+			     const uint16_t *users, uint16_t *scc)
+{
+	uint16_t *index, *low, *next, *on_stack, *stack, *calls;
+	uint16_t counter = 0, n_stack = 0, n_calls = 0;
+	uint16_t i;
+
+	index = calloc((size_t)n_mods * 6, sizeof(uint16_t));
+	if (index == NULL)
+		return -ENOMEM;
+	low = index + n_mods;
+	next = low + n_mods;
+	on_stack = next + n_mods;
+	stack = on_stack + n_mods;
+	calls = stack + n_mods;
+
+	for (i = 0; i < n_mods; i++) {
+		if (users[i] == 0 || index[i] != 0)
+			continue;
+
+		index[i] = low[i] = ++counter;
+		stack[n_stack++] = i;
+		on_stack[i] = 1;
+		calls[n_calls++] = i;
+
+		while (n_calls > 0) {
+			uint16_t v = calls[n_calls - 1];
+			const struct mod *m = depmod->modules.array[v];
+			uint16_t w;
+
+			if (next[v] < m->deps.count) {
+				const struct mod *dep = m->deps.array[next[v]++];
+
+				w = dep->idx;
+				if (index[w] == 0) {
+					index[w] = low[w] = ++counter;
+					stack[n_stack++] = w;
+					on_stack[w] = 1;
+					calls[n_calls++] = w;
+				} else if (on_stack[w] && index[w] < low[v]) {
+					low[v] = index[w];
+				}
+				continue;
+			}
+
+			n_calls--;
+			if (n_calls > 0 && low[v] < low[calls[n_calls - 1]])
+				low[calls[n_calls - 1]] = low[v];
+
+			if (low[v] != index[v])
+				continue;
+
+			/* v starts a component: pop it and the modules above it */
+			w = stack[--n_stack];
+			on_stack[w] = 0;
+			if (w == v) {
+				if (mod_depends_on_itself(m))
+					scc[v] = index[v];
+				continue;
+			}
+			scc[w] = index[v];
+			do {
+				w = stack[--n_stack];
+				on_stack[w] = 0;
+				scc[w] = index[v];
+			} while (w != v);
+		}
+	}
+
+	free(index);
+	return 0;
+}
+
 static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_t *users)
 {
 	int num_cyclic = 0;
@@ -1938,6 +2024,7 @@ static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_
 	int i;
 	int err;
 	struct array stack;
+	_cleanup_free_ uint16_t *scc = NULL;
 	struct mod *m;
 	struct mod *root;
 	struct hash *loop_set;
@@ -1945,8 +2032,14 @@ static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_
 	/* paths to follow, only allocated on first use */
 	array_init(&stack, n_mods);
 
+	_clang_suppress_alloc_ scc = calloc(n_mods, sizeof(uint16_t));
+	if (scc == NULL || depmod_find_loops(depmod, n_mods, users, scc) < 0) {
+		ERR("No memory to report cycles\n");
+		goto out_list;
+	}
+
 	for (i = 0; i < n_mods; i++) {
-		if (users[i] <= 0)
+		if (scc[i] == 0)
 			continue;
 		m = depmod->modules.array[i];
 		l = kmod_list_append(roots, m);
@@ -1967,7 +2060,7 @@ static void depmod_report_cycles(struct depmod *depmod, uint16_t n_mods, uint16_
 		root = roots->data;
 		l = kmod_list_remove(roots);
 		roots = l;
-		err = depmod_report_cycles_from_root(root, &roots, &stack, loop_set);
+		err = depmod_report_cycles_from_root(root, &roots, &stack, scc, loop_set);
 		if (err < 0)
 			goto out_hash;
 	}
