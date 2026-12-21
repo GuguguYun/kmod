@@ -1894,10 +1894,10 @@ static int depmod_report_cycles_from_root(struct mod *root_mod, struct kmod_list
 			struct mod *dep = *itr;
 
 			/*
-			 * Only follow paths that do not cross themselves: a loop
-			 * that does not go through the root is reported when
-			 * starting from one of its own modules, and going around
-			 * it from here would never end.
+			 * Only follow paths that do not cross themselves: going
+			 * around a loop that does not include the root would never
+			 * end. Its modules stay in roots, unless a reported cycle
+			 * already went through them.
 			 */
 			if (dep != root->mod && vertex_in_path(vertex, dep))
 				continue;
