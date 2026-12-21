@@ -344,19 +344,17 @@ static uint32_t index_get_mask(const struct index_node *node)
 /*
  * Returns the size of the node and its children. It is computed in 64 bits so
  * that index_write() can tell when the index is too big for the node offsets,
- * node->total is only meaningful when it is not.
+ * node->size and node->total are only meaningful when it is not.
  */
 static uint64_t index_calculate_size(struct index_node *node)
 {
-	uint64_t total = 0;
-
-	node->size = 0;
+	uint64_t size = 0, total = 0;
 
 	if (index__haschildren(node)) {
 		int i;
 
-		node->size += 2; /* first + last, uint8_t */
-		node->size += (node->last - node->first + 1) * sizeof(uint32_t);
+		size += 2; /* first + last, uint8_t */
+		size += (node->last - node->first + 1) * sizeof(uint32_t);
 
 		for (i = node->first; i <= node->last; i++) {
 			struct index_node *child = node->children[i];
@@ -366,19 +364,20 @@ static uint64_t index_calculate_size(struct index_node *node)
 	}
 
 	if (node->prefix[0])
-		node->size += strlen(node->prefix) + 1;
+		size += strlen(node->prefix) + 1;
 
 	if (node->values) {
 		const struct index_value *v;
 
-		node->size += sizeof(uint32_t);
+		size += sizeof(uint32_t);
 
 		for (v = node->values; v != NULL; v = v->next) {
-			node->size += sizeof(uint32_t);
-			node->size += strlen(v->value) + 1;
+			size += sizeof(uint32_t);
+			size += strlen(v->value) + 1;
 		}
 	}
-	total += node->size;
+	total += size;
+	node->size = size;
 	node->total = total;
 
 	return total;
