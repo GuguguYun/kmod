@@ -341,39 +341,50 @@ static uint32_t index_get_mask(const struct index_node *node)
 	return mask;
 }
 
-static uint32_t index_calculate_size(struct index_node *node)
+static int index_calculate_size(struct index_node *node, uint32_t max)
 {
-	node->size = node->total = 0;
+	uint64_t size = 0, total = 0;
 
 	if (index__haschildren(node)) {
 		int i;
 
-		node->size += 2; /* first + last, uint8_t */
-		node->size += (node->last - node->first + 1) * sizeof(uint32_t);
+		size += 2; /* first + last, uint8_t */
+		size += (node->last - node->first + 1) * sizeof(uint32_t);
 
 		for (i = node->first; i <= node->last; i++) {
 			struct index_node *child = node->children[i];
-			if (child != NULL)
-				node->total += index_calculate_size(child);
+
+			if (child == NULL)
+				continue;
+			if (index_calculate_size(child, max) < 0)
+				return -1;
+			total += child->total;
+			if (total > max)
+				return -1;
 		}
 	}
 
 	if (node->prefix[0])
-		node->size += strlen(node->prefix) + 1;
+		size += strlen(node->prefix) + 1;
 
 	if (node->values) {
 		const struct index_value *v;
 
-		node->size += sizeof(uint32_t);
+		size += sizeof(uint32_t);
 
 		for (v = node->values; v != NULL; v = v->next) {
-			node->size += sizeof(uint32_t);
-			node->size += strlen(v->value) + 1;
+			size += sizeof(uint32_t);
+			size += strlen(v->value) + 1;
 		}
 	}
-	node->total += node->size;
+	total += size;
+	if (total > max)
+		return -1;
 
-	return node->total;
+	node->size = size;
+	node->total = total;
+
+	return 0;
 }
 
 /*
@@ -461,7 +472,11 @@ static int index_write(struct index_node *node, FILE *out)
 	const uint32_t first_off = 3 * sizeof(uint32_t);
 	uint32_t u;
 
-	index_calculate_size(node);
+	/* Node offsets have to fit below the flags, see enum node_offset */
+	if (index_calculate_size(node, INDEX_NODE_MASK - first_off) < 0) {
+		ERR("index too large: node offsets must stay below 256 MiB\n");
+		return -EFBIG;
+	}
 
 	u = htobe32(INDEX_MAGIC);
 	fwrite(&u, sizeof(u), 1, out);
