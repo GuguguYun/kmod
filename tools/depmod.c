@@ -455,7 +455,7 @@ static uint32_t index_write__node(const struct index_node *node, FILE *out,
 	return node->total;
 }
 
-static void index_write(struct index_node *node, FILE *out)
+static int index_write(struct index_node *node, FILE *out)
 {
 	/* First 3 words are magic, index, offset of node */
 	const uint32_t first_off = 3 * sizeof(uint32_t);
@@ -474,6 +474,8 @@ static void index_write(struct index_node *node, FILE *out)
 
 	/* Dump trie */
 	index_write__node(node, out, first_off);
+
+	return 0;
 }
 
 /* configuration parsing **********************************************/
@@ -2147,6 +2149,7 @@ static int output_deps_bin(struct depmod *depmod, FILE *out)
 	struct index_node *idx;
 	size_t i;
 	struct array array;
+	int err;
 
 	if (out == stdout)
 		return 0;
@@ -2192,10 +2195,10 @@ static int output_deps_bin(struct depmod *depmod, FILE *out)
 	}
 
 	array_free_array(&array);
-	index_write(idx, out);
+	err = index_write(idx, out);
 	index_destroy(idx);
 
-	return 0;
+	return err;
 }
 
 static int output_aliases(struct depmod *depmod, FILE *out)
@@ -2221,6 +2224,7 @@ static int output_aliases_bin(struct depmod *depmod, FILE *out)
 {
 	struct index_node *idx;
 	size_t i;
+	int err;
 
 	if (out == stdout)
 		return 0;
@@ -2257,10 +2261,10 @@ static int output_aliases_bin(struct depmod *depmod, FILE *out)
 		}
 	}
 
-	index_write(idx, out);
+	err = index_write(idx, out);
 	index_destroy(idx);
 
-	return 0;
+	return err;
 }
 
 static int output_softdeps(struct depmod *depmod, FILE *out)
@@ -2364,7 +2368,7 @@ static int output_symbols_bin(struct depmod *depmod, FILE *out)
 			    sym->owner->modname);
 	}
 
-	index_write(idx, out);
+	ret = index_write(idx, out);
 
 err_alloc:
 	index_destroy(idx);
@@ -2380,6 +2384,7 @@ static int output_builtin_bin(struct depmod *depmod, FILE *out)
 	FILE *in;
 	struct index_node *idx;
 	char line[PATH_MAX], modname[PATH_MAX];
+	int err;
 
 	if (out == stdout)
 		return 0;
@@ -2404,11 +2409,11 @@ static int output_builtin_bin(struct depmod *depmod, FILE *out)
 		index_insert(idx, modname, "", 0);
 	}
 
-	index_write(idx, out);
+	err = index_write(idx, out);
 	index_destroy(idx);
 	fclose(in);
 
-	return 0;
+	return err;
 }
 
 static int flush_stream(FILE *in, int endchar)
@@ -2490,12 +2495,10 @@ static int output_builtin_alias_bin(struct depmod *depmod, FILE *out)
 		index_insert(idx, value, modname, 0);
 	}
 
-	if (ferror(in)) {
+	if (ferror(in))
 		ret = -EINVAL;
-	} else {
-		index_write(idx, out);
-		ret = 0;
-	}
+	else
+		ret = index_write(idx, out);
 
 	index_destroy(idx);
 	fclose(in);
